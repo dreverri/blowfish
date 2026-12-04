@@ -14,7 +14,7 @@
 [![turbopuffer API compatible](https://img.shields.io/badge/turbopuffer_API-compatible-6f42c1.svg)](compat/README.md)
 [![Website](https://img.shields.io/badge/website-open.endgame.io%2Fblowfish-0b0d12.svg)](https://open.endgame.io/blowfish)
 
-blowfish is a self-hostable search engine that implements the [turbopuffer](https://turbopuffer.com) HTTP API in a single Rust binary. Point it at any S3-compatible bucket (AWS S3, Cloudflare R2, MinIO, or SeaweedFS) or a local directory; the bucket is the only source of truth, with no separate database and no dedicated WAL disk. The official turbopuffer SDKs work against it unchanged by setting the base URL and API key.
+blowfish is a self-hostable search engine that implements the [turbopuffer](https://turbopuffer.com) HTTP API in a single Rust binary. Point it at any S3-compatible bucket (AWS S3, Cloudflare R2, MinIO, or SeaweedFS), a Google Cloud Storage bucket, or a local directory; the bucket is the only source of truth, with no separate database and no dedicated WAL disk. The official turbopuffer SDKs work against it unchanged by setting the base URL and API key.
 
 > **Status: Pre-1.0.** The storage format may still change between releases, so do not store data you cannot re-ingest. Hardening (admission control, soak testing, and failure testing) is ongoing.
 
@@ -226,7 +226,7 @@ CFLAGS="-march=x86-64-v3" CXXFLAGS="-march=x86-64-v3" \
 cargo build --release -p blowfish --features local-models-native
 ```
 
-For S3-compatible storage, pass `--storage-url s3://bucket/prefix` along with `--storage-endpoint`, `--storage-region`, and standard AWS credentials (`AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`), or copy [`blowfish.example.toml`](blowfish.example.toml) and run `blowfish serve --config blowfish.toml`. See [`docs/configuration.md`](docs/configuration.md).
+For S3-compatible storage, pass `--storage-url s3://bucket/prefix` along with `--storage-endpoint`, `--storage-region`, and standard AWS credentials (`AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`). For Google Cloud Storage, pass `--storage-url gs://bucket/prefix`; credentials come from `GOOGLE_APPLICATION_CREDENTIALS`, gcloud's application default credentials, or the instance's service account. Or copy [`blowfish.example.toml`](blowfish.example.toml) and run `blowfish serve --config blowfish.toml`. See [`docs/configuration.md`](docs/configuration.md).
 
 ## Using the SDKs
 
@@ -408,7 +408,7 @@ Pass the returned `bf_...` project key as `TURBOPUFFER_API_KEY` in any official 
 
 ## Deploying
 
-- **Object storage:** point `storage.url` at `s3://bucket/prefix` on AWS S3, Cloudflare R2, MinIO, or SeaweedFS, and configure `storage.endpoint`, `storage.region`, and standard AWS credentials or workload identity ([`docs/configuration.md`](docs/configuration.md), [`blowfish.example.toml`](blowfish.example.toml)). At startup, writable nodes probe `If-None-Match: *` conditional creates; backends that enforce them run in `multi_writer` mode, and backends that do not fall back to `single_writer` mode.
+- **Object storage:** point `storage.url` at `s3://bucket/prefix` on AWS S3, Cloudflare R2, MinIO, or SeaweedFS (configure `storage.endpoint`, `storage.region`, and standard AWS credentials or workload identity), or at `gs://bucket/prefix` on Google Cloud Storage ([`docs/configuration.md`](docs/configuration.md), [`blowfish.example.toml`](blowfish.example.toml)). At startup, writable nodes probe `If-None-Match: *` conditional creates; backends that enforce them run in `multi_writer` mode, and backends that do not fall back to `single_writer` mode.
 - **Read replicas and caching:** start additional stateless query nodes with `--read-only` (`storage.read_only = true`) pointed at the same bucket prefix, backed by memory and local NVMe caches (`storage.cache.disk_dir`). Route by namespace with consistent hashing at your load balancer for cache locality.
 - **Host operations, TLS, metrics, and backups:** [`docs/operations.md`](docs/operations.md) covers running under `systemd` behind Caddy, memory sizing, large namespaces (the automatic recluster and `readercopy`), graceful shutdown, and consistent prefix backups. Prometheus metrics (`GET /metrics` or `--metrics-listen`) are documented in [`docs/metrics.md`](docs/metrics.md), and threat model and request limits in [`docs/security.md`](docs/security.md).
 

@@ -11,7 +11,7 @@ require_auth = false # Set true outside local development.
 # storage_url = "file:///tmp/blowfish"
 
 [storage]
-url = "file:///tmp/blowfish" # Also s3://bucket/prefix, or memory:// for disposable tests.
+url = "file:///tmp/blowfish" # Also s3://bucket/prefix, gs://bucket/prefix, or memory:// for disposable tests.
 # S3-compatible service endpoint; AWS S3 uses its normal endpoint when omitted.
 # endpoint = "http://127.0.0.1:8333"
 # region = "us-east-1"

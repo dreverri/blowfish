@@ -348,6 +348,42 @@ impl Storage {
                         .map_err(|_| Error::Config("invalid S3 prefix"))?,
                 )
             }
+            "gs" => {
+                let bucket = url
+                    .host_str()
+                    .ok_or(Error::Config("GCS URL needs a bucket"))?;
+                if config.region.is_some() || config.profile.is_some() {
+                    return Err(Error::Config(
+                        "storage region and profile apply to S3 only; GCS takes credentials from GOOGLE_APPLICATION_CREDENTIALS, gcloud's application default credentials, or the instance's service account",
+                    ));
+                }
+                // Credentials, in order: GOOGLE_SERVICE_ACCOUNT (a key file), GOOGLE_SERVICE_ACCOUNT_KEY,
+                // GOOGLE_APPLICATION_CREDENTIALS or gcloud's application default credentials, then
+                // the metadata server. Conditional creates use `ifGenerationMatch=0`.
+                let mut b = object_store::gcp::GoogleCloudStorageBuilder::from_env()
+                    .with_bucket_name(bucket)
+                    .with_client_options(
+                        object_store::ClientOptions::new()
+                            .with_pool_idle_timeout(Duration::from_secs(600))
+                            .with_allow_http(
+                                config
+                                    .endpoint
+                                    .as_deref()
+                                    .is_some_and(|e| e.starts_with("http://")),
+                            ),
+                    );
+                // An emulator such as fake-gcs-server (with GOOGLE_SKIP_SIGNATURE=true).
+                if let Some(endpoint) = &config.endpoint {
+                    b = b.with_base_url(endpoint.trim_end_matches('/'));
+                }
+                namespace = serde_json::to_string(&(&config.url, &config.endpoint))
+                    .expect("cache identity serializes");
+                (
+                    Arc::new(b.build()?),
+                    Path::from_url_path(url.path())
+                        .map_err(|_| Error::Config("invalid GCS prefix"))?,
+                )
+            }
             "memory" => {
                 // Each open creates a different ephemeral backend, even with the same URL.
                 namespace = format!("memory:{}", Uuid::new_v4());
@@ -358,7 +394,7 @@ impl Storage {
             }
             _ => {
                 return Err(Error::Config(
-                    "supported storage schemes are file, s3, and memory",
+                    "supported storage schemes are file, s3, gs, and memory",
                 ));
             }
         };

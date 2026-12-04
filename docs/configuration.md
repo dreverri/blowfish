@@ -16,7 +16,7 @@ are errors. Nested storage settings currently follow `bf-storage`'s parser.
 | `require_auth` | `--require-auth` | `BLOWFISH_REQUIRE_AUTH` | `false` |
 | `metrics_listen` | `--metrics-listen` | `BLOWFISH_METRICS_LISTEN` | Disabled |
 | `storage.url` | `--storage-url` | `BLOWFISH_STORAGE_URL` | Required |
-| `storage.endpoint` | `--storage-endpoint` | `BLOWFISH_STORAGE_ENDPOINT` | Backend default |
+| `storage.endpoint` | `--storage-endpoint` | `BLOWFISH_STORAGE_ENDPOINT` | Backend default (S3-compatible service, or a GCS emulator) |
 | `storage.region` | `--storage-region` | `BLOWFISH_STORAGE_REGION` | AWS provider default |
 | `storage.profile` | `--storage-profile` | `BLOWFISH_STORAGE_PROFILE` | AWS provider chain |
 | `storage.read_only` | `--read-only` | `BLOWFISH_READ_ONLY` | `false` |
@@ -68,14 +68,23 @@ variables, listed in [`webapp/README.md`](../webapp/README.md).
 `--config PATH` selects the file. The legacy top-level `storage_url` aliases `storage.url`; do not
 set both. `RUST_LOG` controls tracing, defaulting to `blowfish=info,bf_engine=info`.
 
-Storage schemes implemented today are `file:///absolute/path`, `s3://bucket/optional-prefix`, and
-`memory://`. Memory storage is disposable. Local directories are created if necessary. S3 buckets
-must already exist. For an S3-compatible service, set `storage.endpoint` and `storage.region`.
+Storage schemes implemented today are `file:///absolute/path`, `s3://bucket/optional-prefix`,
+`gs://bucket/optional-prefix` (Google Cloud Storage, native API), and `memory://`. Memory storage is
+disposable. Local directories are created if necessary. S3 and GCS buckets must already exist. For an S3-compatible service, set `storage.endpoint` and `storage.region`.
 An `http://` endpoint enables unencrypted backend HTTP for local testing.
 
 S3 authentication uses the object-store AWS provider chain, including `AWS_ACCESS_KEY_ID`,
 `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, and supported workload identities. An explicit
 `storage.profile` reads that profile from `AWS_SHARED_CREDENTIALS_FILE` or `~/.aws/credentials`.
+GCS authentication, in order: `GOOGLE_SERVICE_ACCOUNT` (a key file path) or
+`GOOGLE_SERVICE_ACCOUNT_KEY` (the key itself), then `GOOGLE_APPLICATION_CREDENTIALS` or gcloud's
+application default credentials (`gcloud auth application-default login`), then the instance's
+service account from the metadata server. `storage.region` and `storage.profile` are S3-only. For an
+emulator, set `storage.endpoint` (for example `http://127.0.0.1:4443`) and
+`GOOGLE_SKIP_SIGNATURE=true`. GCS honors create-only writes (`ifGenerationMatch=0`), so several
+writers are safe; emulators generally do not, and blowfish falls back to single-writer mode on them
+unless `storage.catalog_url` is set.
+
 Pass credentials through your deployment's secrets mechanism; keep them out of repository files,
 URLs, and command history. Status responses strip URL credentials, query strings, and fragments.
 

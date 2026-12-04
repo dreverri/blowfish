@@ -20,7 +20,7 @@ crc32fast = "=1.5.5"
 bytes = "1.11.1"
 chrono = { version = "0.4.45", features = ["serde"] }
 futures = "0.3.31"
-object_store = { version = "=0.14.2", features = ["aws", "fs"] }
+object_store = { version = "=0.14.2", features = ["aws", "fs", "gcp"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 thiserror = "2.0.18"

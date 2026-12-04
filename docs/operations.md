@@ -494,9 +494,10 @@ after that backup are absent from the restored copy. Test the restore and querie
 
 ## Storage and writers
 
-Implemented backends are local filesystem, S3-compatible object storage, and disposable in-memory
-storage. AWS S3, Cloudflare R2, MinIO, and SeaweedFS can be addressed through the S3 backend. Native
-GCS and Azure URLs are not implemented by the current configuration parser. Use a separate prefix
+Implemented backends are local filesystem, S3-compatible object storage, Google Cloud Storage
+(`gs://`, through its native API), and disposable in-memory storage. AWS S3, Cloudflare R2, MinIO,
+and SeaweedFS can be addressed through the S3 backend. Point blowfish at GCS with `gs://`, not at
+its S3-compatible XML endpoint, which ignores conditional writes. Azure is not implemented. Use a separate prefix
 for each deployment, and give its credentials access only to the required bucket/prefix.
 
 At startup, a writable node creates a scratch object, then tries to create it again with

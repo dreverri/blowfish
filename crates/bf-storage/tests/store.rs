@@ -118,6 +118,48 @@ async fn s3_contract() {
     assert!(store.list("").await.unwrap().is_empty());
 }
 
+/// Run explicitly with BF_TEST_GCS_URL (`gs://bucket/.../blowfish-tests/...`, a disposable prefix),
+/// and BF_TEST_GCS_ENDPOINT for an emulator (with GOOGLE_SKIP_SIGNATURE=true). Credentials come from
+/// the usual GOOGLE_* variables or gcloud's application default credentials.
+#[tokio::test]
+#[ignore = "requires an explicitly configured disposable GCS prefix"]
+async fn gcs_contract() {
+    let url = std::env::var("BF_TEST_GCS_URL").unwrap();
+    assert!(url.starts_with("gs://") && url.contains("/blowfish-tests/"));
+    let store = Storage::open(&StorageConfig {
+        url,
+        endpoint: std::env::var("BF_TEST_GCS_ENDPOINT").ok(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    // Native GCS honors create-only writes (ifGenerationMatch=0), so several writers are safe.
+    // Emulators ignore the precondition, and the startup probe falls back to one writer.
+    if std::env::var("BF_TEST_GCS_ENDPOINT").is_err() {
+        assert_eq!(store.mode(), StorageMode::Conditional);
+    }
+    exercise(store.clone()).await;
+    // A large object goes up in parts and reads back intact.
+    let value: Vec<u8> = (0..(12usize << 20) + 7).map(|i| (i % 251) as u8).collect();
+    store
+        .create_unique("big/object", value.clone())
+        .await
+        .unwrap();
+    assert_eq!(store.get("big/object").await.unwrap().as_ref(), &value[..]);
+    store.delete("big/object").await.unwrap();
+    store
+        .delete(&format!(
+            "_system/format/{}.json",
+            bf_storage::BUCKET_FORMAT_VERSION
+        ))
+        .await
+        .unwrap();
+    if store.mode() == StorageMode::SingleWriter {
+        store.delete("_system/writer.json").await.unwrap();
+    }
+    assert!(store.list("").await.unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn create_unique_uploads_large_objects_in_parts_and_reads_back() {
     let dir = tempfile::tempdir().unwrap();
