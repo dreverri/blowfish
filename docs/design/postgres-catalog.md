@@ -140,6 +140,23 @@ A snapshot is a point-in-time restore of the metadata only. Commits after it are
 and garbage collection may have deleted segments that an older snapshot's manifests still name, so
 restore the most recent snapshot and export often (for example, on a schedule).
 
+## On Google Cloud Storage
+
+GCS honors create-only writes natively, so blowfish runs multi-writer on `gs://` with or without a
+catalog. A spot check (2026-12-03): two servers on a laptop, a us-central1 bucket over the internet,
+16 clients, 200 single-row writes. Both runs kept every row.
+
+| | writes/s | p50 | p99 |
+|---|---|---|---|
+| bucket only | 9 | 1,242 ms | 4,850 ms |
+| with a catalog (local Postgres) | 236 | 18 ms | 369 ms |
+
+The gap is larger than on S3-like latency (MW1): every lost slot race costs GCS write latency from
+a distant client, and GCS limits each object to about one mutation per second, which the bucket
+layout's `manifest-latest` and slot races run into. Caveats: one run each, a client far from its
+bucket, and a Postgres on the same machine as the servers. Rerun in-region against Cloud SQL
+before quoting it.
+
 ## Not done yet
 
 - **Pool settings** beyond `BF_CATALOG_POOL`, and client certificates for TLS.
