@@ -313,15 +313,10 @@ fn admin(dir: &tempfile::TempDir, url: &str) -> StorageConfig {
 
 /// Lose the catalog: delete every row of this test's deployment.
 async fn wipe_catalog(dir: &tempfile::TempDir, url: &str) {
-    let (client, connection) = tokio_postgres::connect(url, tokio_postgres::NoTls)
+    bf_storage::PgCatalog::connect(url, &format!("file://{}", dir.path().display()))
         .await
-        .unwrap();
-    tokio::spawn(connection);
-    client
-        .execute(
-            "DELETE FROM bf_objects WHERE deployment = $1",
-            &[&format!("file://{}", dir.path().display())],
-        )
+        .unwrap()
+        .forget_deployment()
         .await
         .unwrap();
 }
@@ -560,5 +555,37 @@ async fn a_deployment_without_a_catalog_migrates_from_its_bucket_layout() {
             .await
             .unwrap(),
         NextResult::Committed(3)
+    );
+}
+
+/// `BF_TEST_CATALOG_TLS_URL`: a catalog that accepts only TLS, with its CA in the URL's
+/// `sslrootcert`. The test connects, and checks that the same URL without the CA is refused.
+#[tokio::test]
+async fn the_catalog_connects_over_verified_tls() {
+    let Ok(url) = std::env::var("BF_TEST_CATALOG_TLS_URL") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir, &url).await;
+    store.create("ns/a/manifest/1.json", "m").await.unwrap();
+    assert_eq!(
+        store.get("ns/a/manifest/1.json").await.unwrap().as_ref(),
+        b"m"
+    );
+    let untrusted: String = url
+        .split_whitespace()
+        .filter(|p| !p.starts_with("sslrootcert="))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let dir = tempfile::tempdir().unwrap();
+    let refused = Storage::open(&StorageConfig {
+        url: format!("file://{}", dir.path().display()),
+        catalog_url: Some(untrusted),
+        ..Default::default()
+    })
+    .await;
+    assert!(
+        refused.is_err(),
+        "a server certificate from an unknown CA was accepted"
     );
 }

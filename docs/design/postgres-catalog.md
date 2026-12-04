@@ -78,6 +78,17 @@ so in practice a rebase only skips entries that committed in the window between 
 commit. The fingerprint check is what makes that window safe: bf-wal's `catalog` test commits a stale
 upsert under an old schema and fails if the catalog lets it through.
 
+## Connecting
+
+`storage.catalog_url` takes either libpq form: `postgres://user:pass@host:5432/db?sslmode=verify-full`
+or `host=... user=... dbname=... sslmode=verify-full`. TLS uses rustls. `sslmode` is `disable`,
+`prefer` (the default: TLS whenever the server offers it), `require`, `verify-ca`, or
+`verify-full`, and whenever TLS is used the server's certificate chain and host name are verified,
+so `require` is as strict as `verify-full`. The platform's trusted roots and Mozilla's are always
+trusted, and `sslrootcert=<PEM file>` adds more, such as Amazon RDS's CA bundle. Use
+`sslmode=verify-full` with a managed Postgres, so that a server that cannot offer TLS is refused
+rather than used in the clear.
+
 ## Snapshots, restore, and migration
 
 `blowfish catalog` copies metadata between the catalog and the bucket, so the bucket can again hold
@@ -119,7 +130,7 @@ restore the most recent snapshot and export often (for example, on a schedule).
 
 ## Not done yet
 
-- **TLS** to Postgres (`NoTls` only), and pool settings beyond `BF_CATALOG_POOL`.
+- **Pool settings** beyond `BF_CATALOG_POOL`, and client certificates for TLS.
 - **Going back** from a catalog to the bucket layout (writing the catalog's metadata to its own
   keys), and pruning old snapshots.
 - **Orphaned rebasable payloads.** `collect_orphan_payloads` ignores keys that name no slot, so a

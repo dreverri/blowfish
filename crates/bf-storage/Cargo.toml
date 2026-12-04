@@ -31,6 +31,10 @@ tokio-postgres = { version = "=0.7.19", features = ["with-uuid-1", "with-chrono-
 deadpool-postgres = "=0.15.0"
 zstd = "=0.13.5"
 base64 = "=0.23.1"
+tokio-postgres-rustls = "=0.14.0"
+rustls = { version = "0.23.46", default-features = false, features = ["std", "aws_lc_rs", "tls12"] }
+rustls-native-certs = "0.8.5"
+webpki-roots = "1.0.12"
 
 [dev-dependencies]
 tempfile = "3.27.0"

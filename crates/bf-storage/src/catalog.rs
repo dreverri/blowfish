@@ -129,8 +129,17 @@ impl std::fmt::Debug for PgCatalog {
     }
 }
 
-fn pg_error(e: impl std::fmt::Display) -> Error {
-    Error::Catalog(e.to_string())
+/// The error and its causes ("db error" alone names none of them).
+fn pg_error(e: impl std::error::Error) -> Error {
+    let mut message = e.to_string();
+    let mut source = e.source();
+    while let Some(cause) = source.map(|e| e.to_string()) {
+        if !message.contains(&cause) {
+            message = format!("{message}: {cause}");
+        }
+        source = source.and_then(|e| e.source());
+    }
+    Error::Catalog(message)
 }
 
 fn store_error(e: impl std::error::Error + Send + Sync + 'static) -> object_store::Error {
@@ -173,10 +182,11 @@ fn under(prefix: Option<&Path>) -> String {
 impl PgCatalog {
     /// Connect, and create or upgrade the schema (serialized across processes).
     pub async fn connect(url: &str, deployment: &str) -> Result<Arc<Self>, Error> {
-        let config: tokio_postgres::Config = url.parse().map_err(pg_error)?;
+        let parsed = crate::catalog_tls::parse(url)?;
+        let config: tokio_postgres::Config = parsed.url.parse().map_err(pg_error)?;
         let manager = deadpool_postgres::Manager::from_config(
             config,
-            tokio_postgres::NoTls,
+            crate::catalog_tls::connector(parsed.root_cert.as_deref())?,
             deadpool_postgres::ManagerConfig {
                 recycling_method: deadpool_postgres::RecyclingMethod::Fast,
             },
@@ -211,6 +221,19 @@ impl PgCatalog {
         tx.batch_execute(MIGRATION).await.map_err(pg_error)?;
         tx.commit().await.map_err(pg_error)?;
         Ok(catalog)
+    }
+
+    /// Delete every row of this deployment: a lost catalog, for tests.
+    #[doc(hidden)]
+    pub async fn forget_deployment(&self) -> Result<u64, Error> {
+        self.client()
+            .await?
+            .execute(
+                "DELETE FROM bf_objects WHERE deployment = $1",
+                &[&self.deployment],
+            )
+            .await
+            .map_err(pg_error)
     }
 
     /// The deployment (storage URL) whose rows this catalog handle reads and writes.

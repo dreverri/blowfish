@@ -2,6 +2,7 @@
 mod cache;
 mod catalog;
 pub use catalog::{NextResult, PgCatalog};
+mod catalog_tls;
 #[cfg(feature = "bench-latency")]
 mod delay;
 mod diagnostics;
