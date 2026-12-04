@@ -1,0 +1,95 @@
+# Postgres metadata catalog
+
+Status: experimental, off by default (`storage.catalog_url`). Fork work, not an upstream decision.
+
+## Why
+
+blowfish keeps everything in the bucket and coordinates writers with create-only PUTs: each WAL slot
+`ns/<ns>/wal/<seq>.wal` is won by exactly one writer, and a loser catches up, revalidates, and retries
+the next slot. Round MW1 (`bench/mw1/`) measured what that costs when metadata requests are cheap
+(1 ms) and data requests are not (8 ms):
+
+- Strong queries: the per-query probe for a newer WAL slot drops from about 10 ms to 2.5 ms (SC1).
+- One writer: commits 1.7 times faster.
+- Eight writers on one namespace: no gain at all. Every writer races for the same next slot, losers
+  retry, and a faster store only makes them lose more often. Throughput stays at about 37 slots/s
+  and p99 reaches seconds.
+
+DuckLake saw the same ceiling: its PR #1969 measured 16 writers committing fewer transactions per
+second than one, and fixed it with a server-side commit queue and group commit.
+
+## Design
+
+Metadata keys (`bf_storage::is_metadata_key`: WAL commit records, manifests and `manifest-latest`,
+indexer leases and build records, namespace settings, branch records, and `_system/`) live in one
+Postgres table, `bf_objects (deployment, key, value, ...)`. Data (segments, slabs, and WAL payloads
+over 64 KiB in `wal-data/`) stays in the bucket.
+
+**Routing, not rewriting.** `catalog::Routed` is an `ObjectStore` that sends metadata keys to
+`catalog::PgStore` and the rest to the bucket. `Storage` keeps all of its own logic (create headers
+and retry identities, redaction, listings), so every existing code path behaves as before:
+
+| Object-store operation | Catalog |
+|---|---|
+| create-only PUT | `INSERT ... ON CONFLICT DO NOTHING` (a WAL slot also takes the namespace lock, below) |
+| overwrite PUT | upsert |
+| GET, ranged GET, HEAD | one row |
+| LIST, list after a key | ordered range scan on the primary key (`COLLATE "C"` sorts like S3) |
+| DELETE | delete |
+
+A listing that can span both stores (the root, `ns/`, or one namespace) merges the two, so namespace
+discovery and cleanup still see everything.
+
+**The bucket and the catalog are paired.** Metadata in the catalog points at data in the bucket,
+so the two must not drift apart. The first server writes one random ID to both
+(`_system/catalog-pairing` in the catalog, `catalog-pairing` in the bucket), and every start compares
+them. A bucket with no ID may adopt the catalog's only while the catalog holds no namespace (a new
+deployment). Otherwise, a wiped or replaced bucket, or a bucket paired with another catalog, stops
+startup with an error. Round MW1's first catalog run is why this exists: it reused a directory name,
+and the catalog trusted the previous run's manifests, whose segments were gone.
+
+**Commits queue instead of racing.** Every WAL slot creation runs in a SQL function that first takes
+a transaction-scoped advisory lock for that namespace's WAL, so concurrent commits wait their turn
+rather than fail and retry (DuckLake's "queue").
+
+**Rebasing, DuckLake-style.** DuckLake retries a commit that lost its snapshot id without rewriting
+data files when no snapshot committed in between conflicts with it, and inserts never conflict with
+inserts. blowfish's equivalent:
+
+- A write is *rebasable* when its effect does not depend on the rows it touches: only
+  `upsert_rows` or `upsert_columns`, with no deletes (only live rows are logged), patches or
+  conditions (they read the row), filters, or copy or branch.
+- Replaying a batch replaces the namespace's schema and metric with the batch's. So a rebasable
+  entry also must not change them, and no entry between the writer's position and its slot may
+  either. Each WAL row carries a fingerprint of its batches' schema and metric (`bf_wal::fingerprint`):
+  0 for an empty fence, `NULL` for an entry whose batches disagree or whose effect is unknown, and
+  `wal_tombstone` for a namespace delete.
+- `bf_create_next(known, ...)`, under the lock, commits a rebasable entry at the next free slot unless
+  an entry after `known` has a different fingerprint, a `NULL` one, or is a tombstone. Then the
+  writer replays the entries in between and its own, exactly as a catch-up would.
+- On conflict, the writer falls back to today's path: catch up, prepare the write again, retry.
+  Everything that is not rebasable always takes today's path, an exact-slot create.
+- Rebasable payloads are staged under `wal-data/<write id>.wal`, which does not name a slot, since the
+  slot is not known until commit. An ambiguous retry (the same write ID) returns the slot it already
+  holds.
+
+Writes are also still checked by `check_writable`, which probes for newer slots before every write,
+so in practice a rebase only skips entries that committed in the window between that probe and the
+commit. The fingerprint check is what makes that window safe: bf-wal's `catalog` test commits a stale
+upsert under an old schema and fails if the catalog lets it through.
+
+## Not done yet
+
+- **TLS** to Postgres (`NoTls` only), and pool settings beyond `BF_CATALOG_POOL`.
+- **Migration** of an existing bucket's metadata into a catalog, and back. A catalog starts empty.
+- **Orphaned rebasable payloads.** `collect_orphan_payloads` ignores keys that name no slot, so a
+  payload staged for a commit that never happened stays until a catalog-aware sweep exists.
+- **Backups.** The bucket is no longer the only source of truth: a restore needs the bucket and the
+  catalog from the same moment.
+- **Group commit across nodes.** Each node already batches its own writers into one entry. DuckLake's
+  second step, merging compatible commits from different clients into one snapshot, would need the
+  catalog to hold queued entries.
+- **Starvation of conditional writes.** A conditional write under a heavy stream of rebasable writes
+  can keep losing its exact slot, as in DuckLake issue #1866. Taking the namespace lock while it
+  revalidates would fix that at the cost of holding the lock longer.
+- **Real-cloud numbers.** MW1 runs on one machine with injected latency; see `bench/mw1/`.

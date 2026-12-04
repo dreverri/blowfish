@@ -69,6 +69,9 @@ enum Command {
         metrics_listen: Option<String>,
         #[arg(long, env = "BLOWFISH_SINGLE_WRITER")]
         single_writer: bool,
+        /// Postgres URL for the metadata catalog (WAL commit records, manifests, and leases).
+        #[arg(long, env = "BLOWFISH_CATALOG_URL", hide_env_values = true)]
+        catalog_url: Option<String>,
         #[command(flatten)]
         tuning: Box<TuningArgs>,
     },
@@ -295,6 +298,7 @@ async fn run() -> Result<bool, Box<dyn std::error::Error>> {
         require_auth,
         metrics_listen,
         single_writer,
+        catalog_url,
         tuning,
     } = command
     else {
@@ -319,6 +323,9 @@ async fn run() -> Result<bool, Box<dyn std::error::Error>> {
     }
     config.storage.read_only |= read_only;
     config.storage.single_writer |= single_writer;
+    if let Some(url) = catalog_url.filter(|u| !u.is_empty()) {
+        config.storage.catalog_url = Some(url);
+    }
     let admin_key = admin_key.or(config.admin_key).filter(|s| !s.is_empty());
     if admin_key.is_none() {
         if require_auth || config.require_auth {

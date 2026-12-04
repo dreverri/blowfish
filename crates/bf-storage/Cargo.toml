@@ -27,6 +27,8 @@ thiserror = "2.0.18"
 tokio = { version = "1.54.0", features = ["full"] }
 url = "2.5.8"
 uuid = { version = "1.29.2", features = ["v4"] }
+tokio-postgres = { version = "=0.7.19", features = ["with-uuid-1", "with-chrono-0_4"] }
+deadpool-postgres = "=0.15.0"
 
 [dev-dependencies]
 tempfile = "3.27.0"

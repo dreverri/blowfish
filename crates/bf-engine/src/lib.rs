@@ -1930,6 +1930,8 @@ type WriteResult = Result<WriteResponse, ApiError>;
 /// A group whose payload is uploading (or uploaded) and whose slot is not yet committed.
 struct Flight {
     seq: u64,
+    /// Committed with `Wal::commit_next` (see `rebasable`): `seq` is only a guess.
+    rebase: bool,
     entry: Arc<WalEntry>,
     upload: tokio::task::JoinHandle<Result<bf_wal::Staged, bf_wal::Error>>,
     /// The entry's serialized size, counted off the commit worker while the payload uploads.
@@ -1947,6 +1949,72 @@ fn serialized_size(entry: &WalEntry) -> u64 {
 
 /// Operations that cannot be evaluated against in-flight groups: deletes, copies, and writes
 /// that scan the whole namespace.
+/// Whether a request's effect is the same whatever is committed between the state it was
+/// prepared against and its slot, as long as the schema is unchanged: an unconditional upsert.
+/// Such writes commute with every other write (DuckLake's "inserts never conflict"), so with a
+/// catalog they take the next free slot instead of racing for an exact one. Deletes are not
+/// included (only live rows are logged), nor patches and conditions (they read the row).
+fn rebasable(op: &Operation) -> bool {
+    let Operation::Write(req, None, ..) = op else {
+        return false;
+    };
+    (req.upsert_rows.is_some() || req.upsert_columns.is_some())
+        && req.patch_rows.is_none()
+        && req.patch_columns.is_none()
+        && req.deletes.is_none()
+        && req.delete_by_filter.is_none()
+        && req.patch_by_filter.is_none()
+        && req.upsert_condition.is_none()
+        && req.patch_condition.is_none()
+        && req.delete_condition.is_none()
+        && req.copy_from_namespace.is_none()
+        && req.branch_from_namespace.is_none()
+}
+
+/// Where the oldest flight's entry landed, or why it did not.
+enum Landing {
+    At(u64),
+    /// Lost a race: resync, then prepare the writes again.
+    Retry(ApiError),
+    Failed(ApiError),
+}
+
+/// Commit a rebasable flight at the next free slot after the state's position, then replay the
+/// entries other writers committed in between, so the state reaches the slot before this one.
+async fn land_rebased(
+    wal: &Wal,
+    store: &Storage,
+    current: &mut NamespaceState,
+    front: &Flight,
+    staged: &bf_wal::Staged,
+) -> Landing {
+    let known = current.seq;
+    match wal.commit_next(known, &front.entry, staged).await {
+        Ok(bf_wal::NextCommit::Committed(seq)) => {
+            for n in known + 1..seq {
+                let entry = match wal.read(n).await {
+                    Ok(Some(entry)) => entry,
+                    Ok(None) => return Landing::Failed(ApiError::new(500, "WAL slot missing")),
+                    Err(e) => return Landing::Failed(log_error(e)),
+                };
+                let bytes = serialized_size(&entry);
+                if let Err(e) = branch::replay_sized(store, wal, n, entry, bytes, current).await {
+                    return Landing::Failed(e);
+                }
+            }
+            Landing::At(seq)
+        }
+        Ok(bf_wal::NextCommit::Conflict) => {
+            let _ = wal.discard(front.seq, &front.entry, staged).await;
+            Landing::Retry(ApiError::new(503, "WAL slot lost"))
+        }
+        Err(e) => {
+            let _ = wal.discard(front.seq, &front.entry, staged).await;
+            Landing::Failed(log_error(e))
+        }
+    }
+}
+
 fn is_barrier(op: &Operation) -> bool {
     match op {
         Operation::Delete(_activity) | Operation::Write(_, Some(_), _activity, ..) => true,
@@ -1982,28 +2050,46 @@ async fn commit_front(
         Err(e) => {
             // A failed stage can have an ambiguous PUT outcome. Its task has finished, so
             // attempt cleanup even though it could not return a Staged value.
-            let _ = wal
-                .discard(front.seq, &front.entry, &bf_wal::Staged::maybe_uploaded())
-                .await;
+            let unknown = if front.rebase {
+                bf_wal::Staged::maybe_uploaded_unslotted()
+            } else {
+                bf_wal::Staged::maybe_uploaded()
+            };
+            let _ = wal.discard(front.seq, &front.entry, &unknown).await;
             Some(e)
         }
         Ok(staged) => {
             let mut current = state.lock().await;
-            if current.seq + 1 != front.seq {
+            let stage = Instant::now();
+            let landing = if front.rebase {
+                land_rebased(wal, store, &mut current, &front, &staged).await
+            } else if current.seq + 1 != front.seq {
                 // The state moved (a catch-up replayed someone else's slot): resync and redo.
-                retry = true;
                 let _ = wal.discard(front.seq, &front.entry, &staged).await;
-                Some(ApiError::new(503, "WAL position changed"))
+                Landing::Retry(ApiError::new(503, "WAL position changed"))
             } else {
-                let stage = Instant::now();
                 let committed = wal.commit(front.seq, &front.entry, &staged).await;
                 bf_wal::record_commit(&committed, front.start);
                 match committed {
                     Ok(CreateResult::Conflict) => {
-                        retry = true;
-                        Some(ApiError::new(503, "WAL slot lost"))
+                        Landing::Retry(ApiError::new(503, "WAL slot lost"))
                     }
-                    Ok(_) => {
+                    Ok(_) => Landing::At(front.seq),
+                    Err(e) => {
+                        let _ = wal.discard(front.seq, &front.entry, &staged).await;
+                        Landing::Failed(log_error(e))
+                    }
+                }
+            };
+            {
+                match landing {
+                    Landing::Retry(e) => {
+                        retry = true;
+                        Some(e)
+                    }
+                    Landing::Failed(e) => Some(e),
+                    Landing::At(seq) => {
+                        front.seq = seq;
                         record_stage("append", stage);
                         let stage = Instant::now();
                         // The payload upload finished, so nothing else holds the entry: move its
@@ -2052,10 +2138,6 @@ async fn commit_front(
                             }
                         }
                     }
-                    Err(e) => {
-                        let _ = wal.discard(front.seq, &front.entry, &staged).await;
-                        Some(log_error(e))
-                    }
                 }
             }
         }
@@ -2076,10 +2158,15 @@ async fn commit_front(
             // Later flights never reached their slots. Let each upload finish before deleting:
             // aborting its task does not stop a running poll or a remote PUT, which could land
             // after the delete. Cleanup owns the handle, independently of the failed writers.
-            let (wal, seq, entry, upload) = (wal.clone(), f.seq, f.entry, f.upload);
+            let (wal, seq, entry, upload, rebase) =
+                (wal.clone(), f.seq, f.entry, f.upload, f.rebase);
             tokio::spawn(async move {
                 let _ = upload.await;
-                let staged = bf_wal::Staged::maybe_uploaded();
+                let staged = if rebase {
+                    bf_wal::Staged::maybe_uploaded_unslotted()
+                } else {
+                    bf_wal::Staged::maybe_uploaded()
+                };
                 if let Err(error) = wal.discard(seq, &entry, &staged).await {
                     tracing::warn!(%error, seq, "abandoned WAL payload cleanup deferred to GC");
                 }
@@ -2353,6 +2440,13 @@ async fn commit_worker(
         }
         record_stage("prepare", stage);
         let seq = current.seq + flights.len() as u64 + 1;
+        // Rebasable only if no batch changes the schema or metric of the state it builds on.
+        let rebase = wal.rebases()
+            && current.exists
+            && pending.iter().all(|p| rebasable(&p.request))
+            && batches
+                .iter()
+                .all(|b| b.schema == current.schema && b.distance_metric == current.metric);
         drop(current);
         if batches.is_empty() {
             reply_all(pending, Ok(results), start);
@@ -2361,7 +2455,13 @@ async fn commit_worker(
         let entry = Arc::new(WalEntry::new(batches));
         let upload = {
             let (wal, entry) = (wal.clone(), entry.clone());
-            tokio::spawn(async move { wal.stage(seq, &entry).await })
+            tokio::spawn(async move {
+                if rebase {
+                    wal.stage_unslotted(&entry).await
+                } else {
+                    wal.stage(seq, &entry).await
+                }
+            })
         };
         let size = {
             let entry = entry.clone();
@@ -2369,6 +2469,7 @@ async fn commit_worker(
         };
         flights.push_back(Flight {
             seq,
+            rebase,
             entry,
             upload,
             size,

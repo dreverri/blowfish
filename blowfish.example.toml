@@ -19,6 +19,9 @@ url = "file:///tmp/blowfish" # Also s3://bucket/prefix, or memory:// for disposa
 read_only = false # Skip the mutating probe, and reject storage writes.
 single_writer = false # Force one writer even if conditional writes are available.
 warm_connections = 256 # Initial S3 idle connection pool size (S3 only; 0 disables).
+# Keep metadata (WAL commit records, manifests, leases, settings) in Postgres; data stays in the
+# bucket. Every server writing this bucket must use the same catalog. See docs/design/postgres-catalog.md.
+# catalog_url = "host=127.0.0.1 user=blowfish dbname=blowfish"
 
 # S3 credentials use AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, and optionally
 # AWS_SESSION_TOKEN, or the selected AWS profile. Do not put credentials in URLs.

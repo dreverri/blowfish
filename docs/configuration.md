@@ -22,6 +22,7 @@ are errors. Nested storage settings currently follow `bf-storage`'s parser.
 | `storage.read_only` | `--read-only` | `BLOWFISH_READ_ONLY` | `false` |
 | `storage.single_writer` | `--single-writer` | `BLOWFISH_SINGLE_WRITER` | `false` |
 | `storage.warm_connections` | — | `BF_WARM_CONNECTIONS` | `256` (S3 only; `0` disables) |
+| `storage.catalog_url` | `--catalog-url` | `BLOWFISH_CATALOG_URL` | None: metadata stays in the bucket. A Postgres URL keeps WAL commit records, manifests, leases, and settings in Postgres ([design](design/postgres-catalog.md)) |
 | `engine.indexing` | `--indexing` | `BLOWFISH_INDEXING` | `true` |
 | `engine.index_rows` | `--index-rows` | `BLOWFISH_INDEX_ROWS` | `1000` |
 | `engine.index_bytes` | `--index-bytes` | `BLOWFISH_INDEX_BYTES` | `8388608` |
