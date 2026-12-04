@@ -78,14 +78,54 @@ so in practice a rebase only skips entries that committed in the window between 
 commit. The fingerprint check is what makes that window safe: bf-wal's `catalog` test commits a stale
 upsert under an old schema and fails if the catalog lets it through.
 
+## Snapshots, restore, and migration
+
+`blowfish catalog` copies metadata between the catalog and the bucket, so the bucket can again hold
+everything needed to recover a deployment:
+
+```sh
+blowfish catalog export                       # save the catalog to a new snapshot in the bucket
+blowfish catalog snapshots                    # list complete snapshots, oldest first
+blowfish catalog import --snapshot latest     # restore a lost catalog (or --snapshot <id>)
+blowfish catalog import --from-bucket-layout  # move a deployment that ran without a catalog
+```
+
+Each takes the server's `--config`, or `--storage-url` and `--catalog-url` (and their environment
+variables).
+
+- **Export** reads every row of the deployment in one repeatable-read transaction, so a snapshot is
+  one moment even while servers write. It is safe beside running servers. The rows (keys relative to
+  the storage prefix, values, retry identities, fingerprints, and tombstone flags) go to
+  `_catalog/snapshots/<id>/rows.jsonl.zst`, then `snapshot.json` (row count, size, and SHA-256),
+  which marks the snapshot complete. Snapshots never sit at metadata keys, so a server without a
+  catalog cannot mistake one for live metadata. Startup probe objects and the single-writer
+  heartbeat are left out.
+- **Import** replaces the deployment's rows in one transaction, with servers stopped. It refuses
+  when the catalog already holds namespaces (pass `--replace`), when the snapshot fails its checksum,
+  and when the snapshot's pairing ID differs from the bucket's. Fingerprints come back with a
+  snapshot, so rebasing works at once.
+- **Migration** (`--from-bucket-layout`) loads the metadata objects a catalog-less server wrote at
+  their own keys and pairs the bucket. Their fingerprints are unknown, so each writer's first
+  rebasable commit after the move takes the exact-slot path once. The old objects stay in the
+  bucket, ignored, as a way back: a server started without `catalog_url` still sees the deployment
+  as it was at the import.
+- **A lost catalog stops startup.** A bucket with a pairing ID and a catalog holding nothing for it
+  fails with an error that names `catalog import --snapshot latest`, rather than starting an empty
+  deployment over the bucket's data.
+
+A snapshot is a point-in-time restore of the metadata only. Commits after it are lost on restore,
+and garbage collection may have deleted segments that an older snapshot's manifests still name, so
+restore the most recent snapshot and export often (for example, on a schedule).
+
 ## Not done yet
 
 - **TLS** to Postgres (`NoTls` only), and pool settings beyond `BF_CATALOG_POOL`.
-- **Migration** of an existing bucket's metadata into a catalog, and back. A catalog starts empty.
+- **Going back** from a catalog to the bucket layout (writing the catalog's metadata to its own
+  keys), and pruning old snapshots.
 - **Orphaned rebasable payloads.** `collect_orphan_payloads` ignores keys that name no slot, so a
   payload staged for a commit that never happened stays until a catalog-aware sweep exists.
-- **Backups.** The bucket is no longer the only source of truth: a restore needs the bucket and the
-  catalog from the same moment.
+- **Continuous backup.** Snapshots are taken by hand or on a schedule; commits since the last one
+  are lost if the catalog is lost. Postgres's own backups (PITR) cover that gap.
 - **Group commit across nodes.** Each node already batches its own writers into one entry. DuckLake's
   second step, merging compatible commits from different clients into one snapshot, would need the
   catalog to hold queued entries.

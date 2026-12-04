@@ -3,6 +3,7 @@ use bf_auth::KeyStore;
 use bf_engine::{Engine, EngineConfig};
 use bf_storage::{Storage, StorageConfig};
 use blowfish::{ServerOptions, metrics_router, prometheus_handle, router};
+mod catalog;
 mod crash;
 mod fdlimit;
 mod keys;
@@ -23,6 +24,8 @@ struct Cli {
 enum Command {
     /// Manage API keys on a running server.
     Keys(keys::Keys),
+    /// Save the Postgres metadata catalog to the bucket, or load metadata from the bucket into it.
+    Catalog(catalog::Catalog),
     /// Upgrade a namespace's ANN and document formats now. A running
     /// server does this in the background by itself. Safe beside a running server.
     Reindex {
@@ -194,6 +197,7 @@ async fn run() -> Result<bool, Box<dyn std::error::Error>> {
     let command = Cli::parse().command;
     let command = match command {
         Command::Keys(keys) => return keys.run().await.map(|()| true),
+        Command::Catalog(catalog) => return catalog.run().await.map(|()| true),
         command => command,
     };
     if let Command::Reindex {

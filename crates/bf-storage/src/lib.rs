@@ -9,6 +9,8 @@ mod disk;
 mod format;
 mod hedge;
 mod keyclass;
+mod snapshot;
+pub use snapshot::{CatalogSnapshot, ImportReport, ImportSource, SNAPSHOT_FORMAT};
 mod local;
 pub use keyclass::is_metadata_key;
 mod mapped;
@@ -133,6 +135,10 @@ pub struct StorageConfig {
     /// A Postgres URL. When set, metadata keys (WAL commit records, manifests, leases,
     /// settings, and `_system/`) live in Postgres and only data stays in the bucket.
     pub catalog_url: Option<String>,
+    /// For catalog administration (`blowfish catalog`): open without the bucket-catalog pairing
+    /// check, so a snapshot can be loaded into an empty or replaced catalog. Never from a file.
+    #[serde(skip)]
+    pub catalog_admin: bool,
 }
 impl Default for StorageConfig {
     fn default() -> Self {
@@ -146,6 +152,7 @@ impl Default for StorageConfig {
             cache: CacheConfig::default(),
             warm_connections: 256,
             catalog_url: None,
+            catalog_admin: false,
         }
     }
 }
@@ -162,6 +169,8 @@ struct Inner {
     serial: Mutex<()>,
     activity: Arc<observed::Activity>,
     catalog: Option<Arc<PgCatalog>>,
+    /// The bucket itself, bypassing the catalog: data keys and catalog snapshots.
+    bucket: Arc<dyn ObjectStore>,
 }
 /// Cloneable store handle. Creates carry a portable body header with a retry identity.
 #[derive(Clone)]
@@ -368,7 +377,7 @@ impl Storage {
             config.single_writer,
             cache,
             local,
-            catalog,
+            catalog.map(|c| (c, !config.catalog_admin)),
         )
         .await?;
         if cfg!(unix) && url.scheme() == "file" && mapped_reads {
@@ -476,7 +485,7 @@ impl Storage {
             false,
             CacheConfig::default(),
             None,
-            Some(catalog),
+            Some((catalog, true)),
         )
         .await
     }
@@ -487,7 +496,7 @@ impl Storage {
         force_single: bool,
         mut cache: CacheConfig,
         local: Option<Arc<local::Local>>,
-        catalog: Option<Arc<PgCatalog>>,
+        catalog: Option<(Arc<PgCatalog>, bool)>,
     ) -> Result<Self, Error> {
         if let Some(namespace) = &mut cache.namespace {
             *namespace = serde_json::to_string(&(&namespace, prefix.as_ref()))
@@ -495,10 +504,17 @@ impl Storage {
         }
         let cache = cache::RangeCache::open(cache).await?;
         let activity = Arc::new(observed::Activity::default());
+        let bucket = backend.clone();
+        let (catalog, check_pairing) = match catalog {
+            Some((catalog, pair)) => (Some(catalog), pair),
+            None => (None, false),
+        };
         let backend: Arc<dyn ObjectStore> = match &catalog {
             Some(catalog) => {
                 let meta = catalog::PgStore(catalog.clone());
-                catalog::pair(&*backend, &meta, &prefix, read_only).await?;
+                if check_pairing {
+                    catalog::pair(&*backend, &meta, &prefix, read_only).await?;
+                }
                 Arc::new(catalog::Routed {
                     data: backend,
                     meta,
@@ -533,6 +549,7 @@ impl Storage {
                 serial: Mutex::new(()),
                 activity,
                 catalog,
+                bucket,
             }),
             Arc::from(""),
         );

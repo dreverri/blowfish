@@ -213,6 +213,11 @@ impl PgCatalog {
         Ok(catalog)
     }
 
+    /// The deployment (storage URL) whose rows this catalog handle reads and writes.
+    pub fn deployment(&self) -> &str {
+        &self.deployment
+    }
+
     async fn client(&self) -> Result<deadpool_postgres::Client, Error> {
         if let Some(delay) = self.delay {
             tokio::time::sleep(delay).await;
@@ -396,6 +401,134 @@ impl PgCatalog {
                 version: None,
             })
             .collect())
+    }
+}
+
+/// One catalog row, as saved to and loaded from the bucket (`crate::snapshot`).
+#[derive(Debug, Clone)]
+pub(crate) struct RawRow {
+    /// The full key, including the storage prefix.
+    pub key: String,
+    pub value: Vec<u8>,
+    pub write_id: Option<Uuid>,
+    pub wal_fp: Option<i64>,
+    pub wal_tombstone: Option<bool>,
+    pub last_modified: DateTime<Utc>,
+}
+
+impl PgCatalog {
+    /// Visit every row of this deployment in key order, as of one moment: the rows are read in a
+    /// single repeatable-read transaction, so concurrent commits are either all in or all out.
+    pub(crate) async fn export_rows(
+        &self,
+        mut each: impl FnMut(RawRow) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let mut client = self.client().await?;
+        let tx = client
+            .build_transaction()
+            .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .await
+            .map_err(pg_error)?;
+        let params: [&(dyn tokio_postgres::types::ToSql + Sync); 1] = [&self.deployment];
+        let rows = tx
+            .query_raw(
+                "SELECT key, value, write_id, wal_fp, wal_tombstone, last_modified
+                 FROM bf_objects WHERE deployment = $1 ORDER BY key",
+                params
+                    .iter()
+                    .map(|p| *p as &dyn tokio_postgres::types::ToSql),
+            )
+            .await
+            .map_err(pg_error)?;
+        futures::pin_mut!(rows);
+        while let Some(row) = rows.next().await {
+            let row = row.map_err(pg_error)?;
+            each(RawRow {
+                key: row.get(0),
+                value: row.get(1),
+                write_id: row.get(2),
+                wal_fp: row.get(3),
+                wal_tombstone: row.get(4),
+                last_modified: row.get(5),
+            })?;
+        }
+        tx.commit().await.map_err(pg_error)?;
+        Ok(())
+    }
+
+    /// Replace this deployment's rows with `rows`, in one transaction. Refuses, changing nothing,
+    /// when the catalog already holds a namespace under `prefix` and `replace` is false. Returns
+    /// whether namespace rows were replaced.
+    pub(crate) async fn load_rows(
+        &self,
+        rows: Vec<RawRow>,
+        prefix: &str,
+        replace: bool,
+    ) -> Result<bool, Error> {
+        use tokio_postgres::binary_copy::BinaryCopyInWriter;
+        use tokio_postgres::types::Type;
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.map_err(pg_error)?;
+        let namespaces = under(Some(&Path::from(format!("{prefix}/ns"))));
+        let existing = tx
+            .query_opt(
+                "SELECT 1 FROM bf_objects WHERE deployment = $1 AND key LIKE $2 LIMIT 1",
+                &[&self.deployment, &namespaces],
+            )
+            .await
+            .map_err(pg_error)?
+            .is_some();
+        if existing && !replace {
+            return Err(Error::Config(
+                "the metadata catalog already holds namespaces for this deployment; stop every server and pass --replace to overwrite them",
+            ));
+        }
+        tx.execute(
+            "DELETE FROM bf_objects WHERE deployment = $1",
+            &[&self.deployment],
+        )
+        .await
+        .map_err(pg_error)?;
+        let sink = tx
+            .copy_in(
+                "COPY bf_objects (deployment, key, value, write_id, wal_fp, wal_tombstone, last_modified)
+                 FROM STDIN BINARY",
+            )
+            .await
+            .map_err(pg_error)?;
+        let writer = BinaryCopyInWriter::new(
+            sink,
+            &[
+                Type::TEXT,
+                Type::TEXT,
+                Type::BYTEA,
+                Type::UUID,
+                Type::INT8,
+                Type::BOOL,
+                Type::TIMESTAMPTZ,
+            ],
+        );
+        futures::pin_mut!(writer);
+        for row in &rows {
+            writer
+                .as_mut()
+                .write(&[
+                    &self.deployment,
+                    &row.key,
+                    &row.value,
+                    &row.write_id,
+                    &row.wal_fp,
+                    &row.wal_tombstone,
+                    &row.last_modified,
+                ])
+                .await
+                .map_err(pg_error)?;
+        }
+        writer.finish().await.map_err(pg_error)?;
+        tx.commit().await.map_err(pg_error)?;
+        Ok(existing)
     }
 }
 
@@ -648,6 +781,24 @@ pub(crate) async fn pair(
         mode: PutMode::Create,
         ..Default::default()
     };
+    // A paired bucket whose catalog has no ID lost its catalog: restore it rather than start a
+    // new, empty deployment over data that metadata no longer describes.
+    let paired = match data.head(&in_bucket).await {
+        Ok(_) => true,
+        Err(object_store::Error::NotFound { .. }) => false,
+        Err(e) => return Err(e.into()),
+    };
+    if paired {
+        match meta.head(&in_catalog).await {
+            Ok(_) => {}
+            Err(object_store::Error::NotFound { .. }) => {
+                return Err(Error::Config(
+                    "the bucket is paired with a metadata catalog, but this catalog holds nothing for it: restore it with `blowfish catalog import --snapshot latest`",
+                ));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
     if !read_only {
         let id = Uuid::new_v4().to_string();
         match meta.put_opts(&in_catalog, id.into(), create.clone()).await {
@@ -746,6 +897,9 @@ impl Routed {
     }
 }
 
+/// Merge a bucket listing (`a`) and a catalog listing (`b`). Bucket objects at metadata keys are
+/// dropped: with a catalog they are never live (for example, the files a deployment wrote before it
+/// moved to a catalog, which stay as a way back).
 fn merged(
     a: BoxStream<'static, object_store::Result<ObjectMeta>>,
     b: BoxStream<'static, object_store::Result<ObjectMeta>>,
@@ -753,7 +907,12 @@ fn merged(
     futures::stream::once(async move {
         use futures::TryStreamExt;
         let collected = async {
-            let mut all: Vec<ObjectMeta> = a.try_collect().await?;
+            let mut all: Vec<ObjectMeta> = a
+                .try_filter(|o| {
+                    futures::future::ready(!crate::is_metadata_key(o.location.as_ref()))
+                })
+                .try_collect()
+                .await?;
             all.extend(b.try_collect::<Vec<_>>().await?);
             all.sort_by(|x, y| x.location.cmp(&y.location));
             Ok::<_, object_store::Error>(all)
@@ -853,6 +1012,8 @@ impl ObjectStore for Routed {
             Side::Data => self.data.list_with_delimiter(prefix).await,
             Side::Both => {
                 let mut a = self.data.list_with_delimiter(prefix).await?;
+                a.objects
+                    .retain(|o| !crate::is_metadata_key(o.location.as_ref()));
                 let b = self.meta.list_with_delimiter(prefix).await?;
                 a.objects.extend(b.objects);
                 a.objects.sort_by(|x, y| x.location.cmp(&y.location));

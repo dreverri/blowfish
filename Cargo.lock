@@ -367,6 +367,7 @@ name = "bf-storage"
 version = "0.1.125"
 dependencies = [
  "async-trait",
+ "base64 0.23.1",
  "bf-alloc",
  "bytes",
  "chrono",
@@ -386,6 +387,7 @@ dependencies = [
  "tokio-postgres",
  "url",
  "uuid",
+ "zstd",
 ]
 
 [[package]]
