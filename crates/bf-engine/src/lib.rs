@@ -1981,6 +1981,9 @@ enum Landing {
 
 /// Commit a rebasable flight at the next free slot after the state's position, then replay the
 /// entries other writers committed in between, so the state reaches the slot before this one.
+/// WAL entries a rebased commit fetches at once while replaying the entries before its slot.
+const REBASE_READ_AHEAD: usize = 16;
+
 async fn land_rebased(
     wal: &Wal,
     store: &Storage,
@@ -1991,8 +1994,14 @@ async fn land_rebased(
     let known = current.seq;
     match wal.commit_next(known, &front.entry, staged).await {
         Ok(bf_wal::NextCommit::Committed(seq)) => {
-            for n in known + 1..seq {
-                let entry = match wal.read(n).await {
+            // Fetch the entries that landed first concurrently (each can be a payload GET from
+            // the bucket), and replay them in order as they arrive.
+            use futures::StreamExt;
+            let mut entries = futures::stream::iter(known + 1..seq)
+                .map(|n| async move { (n, wal.read(n).await) })
+                .buffered(REBASE_READ_AHEAD);
+            while let Some((n, entry)) = entries.next().await {
+                let entry = match entry {
                     Ok(Some(entry)) => entry,
                     Ok(None) => return Landing::Failed(ApiError::new(500, "WAL slot missing")),
                     Err(e) => return Landing::Failed(log_error(e)),

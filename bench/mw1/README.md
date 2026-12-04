@@ -50,6 +50,22 @@ How to read it:
   each metadata file on macOS, which costs more here than a Postgres commit does.
 - The catalog's p50 rises with 8 writers and 100 KB payloads (281 vs 96 ms). A rebased writer
   replays the entries that landed before its slot, one payload GET at a time (8 ms each), while
-  holding its namespace state lock. Fetching those entries in parallel is the obvious next step.
+  holding its namespace state lock. Fetching them concurrently helped (below), but did not close
+  the gap.
 - One machine, injected latency, and a local Postgres: rerun on EC2 with S3 and RDS before quoting
   absolute numbers.
+
+## Rebase replay: serial vs concurrent fetch (Apple M4, 2026-12-03)
+
+`m4-d8-m1-rebase-replay.jsonl`: catalog arm only, 8 writers × 4 clients, 15 s, catalog over TLS
+(`verify-full`), two builds alternated A B B A twice. Medians of 4 runs; all verified their rows.
+
+| Case | metric | serial | concurrent (16) |
+|---|---|---|---|
+| 100 KB writes | writes/s | 111 | 142 |
+| 100 KB writes | p50 / p99 | 271 / 711 ms | 190 / 687 ms |
+| small writes | writes/s | 402 | 523 |
+| small writes | p50 / p99 | 85 / 175 ms | 68 / 135 ms |
+
+With 100 KB writes the median is still about twice the bucket arm's 96 ms: replay and apply still
+run under the namespace state lock, one entry at a time.
