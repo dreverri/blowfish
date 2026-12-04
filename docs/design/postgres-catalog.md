@@ -106,11 +106,13 @@ Google Cloud SQL (with Google-managed CAS certificates) names each instance by a
 name, with the instance's CA from `gcloud sql instances describe <instance> --format="value(serverCaCert.cert)"`:
 
 ```text
-host=<id>.<region>.sql.goog hostaddr=<instance IP> user=... dbname=... sslmode=verify-full sslrootcert=/path/server-ca.pem
+host=<id>.<region>.sql.goog. hostaddr=<instance IP> user=... dbname=... sslmode=verify-full sslrootcert=/path/server-ca.pem
 ```
 
-Its certificates write the name with a trailing dot, which rustls never matches on its own, so the
-catalog's verifier accepts a name that differs only by that dot, once the chain has verified.
+Keep the trailing dot in `host`: the certificates write the name with it, and libpq (`psql`) matches
+names exactly. rustls never matches such a name on its own, so the catalog's verifier accepts a name
+that differs only by that dot once the chain has verified; blowfish accepts `host` with or without
+the dot.
 
 ## Snapshots, restore, and migration
 

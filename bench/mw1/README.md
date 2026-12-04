@@ -69,3 +69,32 @@ How to read it:
 
 With 100 KB writes the median is still about twice the bucket arm's 96 ms: replay and apply still
 run under the namespace state lock, one entry at a time.
+
+## Real cloud: GCS and Cloud SQL (2026-12-04)
+
+`gcp-n2-8-cloudsql-2vcpu.jsonl`, from `cloud.py`: an n2-standard-8 VM, a GCS bucket, and Cloud SQL for
+PostgreSQL 17 (2 dedicated vCPUs, 7.5 GB, public IP, TLS `verify-full`), all in us-central1. No
+injected latency. 4 clients per writer, 15 s per run, arms alternated A B B A twice: medians of 4
+runs. All 48 runs had zero errors and verified their rows.
+
+| Case | writes/s bucket / catalog | p50 ms bucket / catalog | p99 ms bucket / catalog | lost slot races (bucket) |
+|---|---|---|---|---|
+| 1 writer, small writes | 25 / 439 | 142 / 9 | 418 / 17 | 0 |
+| 4 writers, small writes | 29 / 430 | 129 / 16 | 6,177 / 198 | 182 |
+| 8 writers, small writes | 32 / 367 | 131 / 64 | 9,411 / 371 | 493 |
+| 1 writer, 100 KB writes | 19 / 58 | 197 / 63 | 368 / 198 | 0 |
+| 4 writers, 100 KB writes | 20 / 62 | 183 / 209 | 15,748 / 790 | 71 |
+| 8 writers, 100 KB writes | 22 / 80 | 179 / 396 | 16,354 / 1,155 | 181 |
+
+How to read it:
+
+- On GCS, today's protocol tops out near 20 to 30 writes/s however many writers there are, and with
+  several writers p99 reaches 6 to 16 s. The catalog removes the races (0 lost) and gives 3 to 17
+  times the throughput, with p99 under about 1.2 s.
+- One writer gains too, since a commit is a Postgres round trip instead of GCS writes: 142 to 9 ms
+  p50 for small writes.
+- With 4 and 8 writers and 100 KB writes the catalog's median is worse (396 vs 179 ms at 8
+  writers): a rebased writer still downloads, from GCS, each payload that landed before its slot,
+  under its namespace state lock. Same pattern as the simulated rounds, larger here because a GCS
+  read costs more.
+- Cloud SQL was reached over its public IP; a private IP would cut each round trip a little.
