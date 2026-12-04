@@ -5,6 +5,10 @@
 //! certificate chain and host name are verified, so `require` is as strict as `verify-full`.
 //! `sslrootcert` names a PEM file of extra trusted CAs (for example, Amazon RDS's bundle); the
 //! platform's roots and Mozilla's are always trusted.
+//!
+//! Google Cloud SQL's certificates name the instance as a fully qualified DNS name with a trailing
+//! dot (`<id>.<region>.sql.goog.`), which rustls never matches. [`TrailingDot`] accepts such a name
+//! after the chain has verified; connect with `host=<that name> hostaddr=<the instance IP>`.
 use crate::Error;
 use std::sync::Arc;
 
@@ -112,19 +116,118 @@ pub(crate) fn connector(
             })?;
         }
     }
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|_| Error::Config("TLS setup failed"))?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let webpki = rustls::client::WebPkiServerVerifier::builder_with_provider(
+        Arc::new(roots),
+        provider.clone(),
+    )
+    .build()
+    .map_err(|_| Error::Config("TLS setup failed"))?;
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|_| Error::Config("TLS setup failed"))?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(TrailingDot(webpki)))
+        .with_no_client_auth();
     Ok(tokio_postgres_rustls::MakeRustlsConnect::new(config))
+}
+
+/// The standard verifier, except that a certificate whose DNS names differ from the server name
+/// only by a trailing dot is accepted. rustls checks the name last, after the chain, validity
+/// dates, and revocation, so a name-only failure means everything else verified.
+#[derive(Debug)]
+struct TrailingDot(Arc<rustls::client::WebPkiServerVerifier>);
+
+impl rustls::client::danger::ServerCertVerifier for TrailingDot {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        server_name: &rustls::pki_types::ServerName<'_>,
+        ocsp_response: &[u8],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        use rustls::{CertificateError, Error::InvalidCertificate};
+        let result =
+            self.0
+                .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now);
+        match (&result, server_name) {
+            (
+                Err(InvalidCertificate(
+                    CertificateError::NotValidForName
+                    | CertificateError::NotValidForNameContext { .. },
+                )),
+                rustls::pki_types::ServerName::DnsName(name),
+            ) if dns_names(end_entity)
+                .iter()
+                .any(|san| same_host(san, name.as_ref())) =>
+            {
+                Ok(rustls::client::danger::ServerCertVerified::assertion())
+            }
+            _ => result,
+        }
+    }
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.0.verify_tls12_signature(message, cert, dss)
+    }
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.0.verify_tls13_signature(message, cert, dss)
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.supported_verify_schemes()
+    }
+}
+
+/// Exact host names (no wildcards), equal ignoring ASCII case and one trailing dot.
+fn same_host(san: &str, name: &str) -> bool {
+    let (san, name) = (
+        san.strip_suffix('.').unwrap_or(san),
+        name.strip_suffix('.').unwrap_or(name),
+    );
+    !san.is_empty() && !san.contains('*') && san.eq_ignore_ascii_case(name)
+}
+
+/// The certificate's subjectAltName DNS names.
+fn dns_names(cert: &[u8]) -> Vec<String> {
+    use x509_cert::der::Decode;
+    use x509_cert::ext::pkix::{SubjectAltName, name::GeneralName};
+    let Ok(cert) = x509_cert::Certificate::from_der(cert) else {
+        return vec![];
+    };
+    match cert.tbs_certificate.get::<SubjectAltName>() {
+        Ok(Some((_, SubjectAltName(names)))) => names
+            .into_iter()
+            .filter_map(|n| match n {
+                GeneralName::DnsName(dns) => Some(dns.to_string()),
+                _ => None,
+            })
+            .collect(),
+        _ => vec![],
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Parsed, parse};
+    use super::{Parsed, parse, same_host};
+
+    #[test]
+    fn host_names_match_up_to_one_trailing_dot() {
+        assert!(same_host("a.b.sql.goog.", "a.b.sql.goog"));
+        assert!(same_host("A.b.sql.goog", "a.b.sql.goog."));
+        assert!(!same_host("a.b.sql.goog.", "x.b.sql.goog"));
+        assert!(!same_host("*.b.sql.goog.", "a.b.sql.goog"));
+        assert!(!same_host(".", ""));
+    }
 
     #[test]
     fn libpq_options_are_rewritten() {

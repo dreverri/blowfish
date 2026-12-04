@@ -101,6 +101,17 @@ trusted, and `sslrootcert=<PEM file>` adds more, such as Amazon RDS's CA bundle.
 `sslmode=verify-full` with a managed Postgres, so that a server that cannot offer TLS is refused
 rather than used in the clear.
 
+Google Cloud SQL (with Google-managed CAS certificates) names each instance by a DNS name such as
+`<id>.<region>.sql.goog.`, which does not resolve publicly. Connect by IP and verify against that
+name, with the instance's CA from `gcloud sql instances describe <instance> --format="value(serverCaCert.cert)"`:
+
+```text
+host=<id>.<region>.sql.goog hostaddr=<instance IP> user=... dbname=... sslmode=verify-full sslrootcert=/path/server-ca.pem
+```
+
+Its certificates write the name with a trailing dot, which rustls never matches on its own, so the
+catalog's verifier accepts a name that differs only by that dot, once the chain has verified.
+
 ## Snapshots, restore, and migration
 
 `blowfish catalog` copies metadata between the catalog and the bucket, so the bucket can again hold
