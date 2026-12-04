@@ -977,6 +977,17 @@ impl Storage {
             )
             .await
     }
+    /// With a catalog: make sure write `write_id`, staged for no slot, can never commit under the
+    /// WAL directory `dir`. Returns false if it already committed. The payload may be deleted only
+    /// after this returns true.
+    pub async fn abandon_write(&self, dir: &str, write_id: Uuid) -> Result<bool, Error> {
+        let Some(catalog) = &self.0.catalog else {
+            return Err(Error::NoCatalog);
+        };
+        self.writable()?;
+        let dir = format!("{}/", self.path(dir).as_ref());
+        catalog.abandon(&dir, write_id).await
+    }
     async fn prepare_local(&self, path: &Path) -> Result<(), Error> {
         if self.in_catalog(path) {
             return Ok(());

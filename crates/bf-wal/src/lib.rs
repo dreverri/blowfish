@@ -910,11 +910,14 @@ impl Wal {
     /// must lose its conditional commit, rather than publish a reference to a deleted payload.
     /// Fill earlier gaps in order, preserving the contiguous log. Payloads referenced by occupied
     /// slots remain intact, regardless of age; checkpoint reclamation is a separate operation.
-    /// Legacy UUID-only keys have no attempted slot to fence and are left untouched.
+    /// UUID-only keys name no slot. With a catalog they are rebasable writes' payloads: each is
+    /// fenced in the catalog (it can then never commit) before it is deleted, and kept if its
+    /// write committed. Without a catalog they are legacy and left untouched.
     pub async fn collect_orphan_payloads(&self, cutoff: DateTime<Utc>) -> Result<usize, Error> {
         self.store.check_bucket_format().await?;
         self.latest_manifest().await?;
         let mut attempts = std::collections::BTreeMap::<u64, Vec<String>>::new();
+        let mut unslotted = vec![];
         for object in self
             .store
             .list(&format!("ns/{}/wal-data/", self.namespace))
@@ -934,9 +937,26 @@ impl Wal {
                 .filter(|seq| *seq > 0);
             if let Some(seq) = attempt {
                 attempts.entry(seq).or_default().push(object.key);
+            } else if let Some(id) = object
+                .key
+                .rsplit('/')
+                .next()
+                .and_then(|name| name.strip_suffix(".wal"))
+                .and_then(|name| Uuid::parse_str(name).ok())
+            {
+                unslotted.push((id, object.key));
             }
         }
         let mut removed = 0;
+        if self.store.has_catalog() {
+            let dir = format!("ns/{}/wal/", self.namespace);
+            for (id, key) in unslotted {
+                if self.store.abandon_write(&dir, id).await? {
+                    self.store.delete(&key).await?;
+                    removed += 1;
+                }
+            }
+        }
         for (seq, keys) in attempts {
             let record = match self.record(seq).await? {
                 Some(record) => record,

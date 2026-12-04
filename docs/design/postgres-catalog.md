@@ -67,11 +67,23 @@ inserts. blowfish's equivalent:
 - `bf_create_next(known, ...)`, under the lock, commits a rebasable entry at the next free slot unless
   an entry after `known` has a different fingerprint, a `NULL` one, or is a tombstone. Then the
   writer replays the entries in between and its own, exactly as a catch-up would.
+- The writer fetches the entries in between concurrently (16 at a time) and replays them in order.
 - On conflict, the writer falls back to today's path: catch up, prepare the write again, retry.
   Everything that is not rebasable always takes today's path, an exact-slot create.
 - Rebasable payloads are staged under `wal-data/<write id>.wal`, which does not name a slot, since the
   slot is not known until commit. An ambiguous retry (the same write ID) returns the slot it already
   holds.
+- **Reclaiming them.** The orphan sweep (`Wal::collect_orphan_payloads`, run by the indexer for
+  payloads past the cutoff) calls `bf_abandon` for each such payload: under the namespace lock, it
+  either finds the WAL entry that committed the write (the payload stays) or records the write ID in
+  `bf_abandoned`, which `bf_create_next` refuses from then on. Only then is the payload deleted, so a
+  writer paused between upload and commit can never publish a reference to a deleted payload; it
+  gets a conflict and retries under a new write ID. Fences are not saved in snapshots: a restore runs
+  with every server stopped, so no paused writer survives it.
+
+**The schema is versioned.** `bf_schema` holds the SQL's version. A server upgrades an older catalog
+at startup and refuses one newer than itself, so an old server in a rolling upgrade cannot replace
+newer functions with its own (it would, for example, drop the abandoned-write check).
 
 Writes are also still checked by `check_writable`, which probes for newer slots before every write,
 so in practice a rebase only skips entries that committed in the window between that probe and the
@@ -133,8 +145,6 @@ restore the most recent snapshot and export often (for example, on a schedule).
 - **Pool settings** beyond `BF_CATALOG_POOL`, and client certificates for TLS.
 - **Going back** from a catalog to the bucket layout (writing the catalog's metadata to its own
   keys), and pruning old snapshots.
-- **Orphaned rebasable payloads.** `collect_orphan_payloads` ignores keys that name no slot, so a
-  payload staged for a commit that never happened stays until a catalog-aware sweep exists.
 - **Continuous backup.** Snapshots are taken by hand or on a schedule; commits since the last one
   are lost if the catalog is lost. Postgres's own backups (PITR) cover that gap.
 - **Group commit across nodes.** Each node already batches its own writers into one entry. DuckLake's
@@ -143,4 +153,6 @@ restore the most recent snapshot and export often (for example, on a schedule).
 - **Starvation of conditional writes.** A conditional write under a heavy stream of rebasable writes
   can keep losing its exact slot, as in DuckLake issue #1866. Taking the namespace lock while it
   revalidates would fix that at the cost of holding the lock longer.
+- **Pruning `bf_abandoned`.** One small row per reclaimed payload, kept forever. Rows older than
+  any plausible writer pause could go.
 - **Real-cloud numbers.** MW1 runs on one machine with injected latency; see `bench/mw1/`.

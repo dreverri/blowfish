@@ -102,3 +102,60 @@ async fn a_stale_upsert_cannot_rebase_past_a_schema_change() {
         2_000
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reclaimed_rebasable_payload_can_never_commit() {
+    let Ok(url) = std::env::var("BF_TEST_CATALOG_URL") else {
+        eprintln!("skipped: BF_TEST_CATALOG_URL is not set");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let store = Storage::open(&StorageConfig {
+        url: format!("file://{}", dir.path().display()),
+        catalog_url: Some(url),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let wal = Wal::new(store, "n").unwrap();
+    let s0 = schema(&["x"]);
+    let big = |first: u64| {
+        let mut e = entry(first, &s0);
+        e.batches[0].upserts = (first..first + 2_000)
+            .map(|id| serde_json::from_value(json!({"id": id, "x": "z".repeat(64)})).unwrap())
+            .collect();
+        e
+    };
+    let payload = |e: &WalEntry| dir.path().join(format!("ns/n/wal-data/{}.wal", e.write_id));
+
+    let first = entry(1, &s0);
+    let staged = wal.stage(1, &first).await.unwrap();
+    wal.commit(1, &first, &staged).await.unwrap();
+    // One rebasable write commits; another uploads its payload and then pauses.
+    let committed = big(10_000);
+    let staged = wal.stage_unslotted(&committed).await.unwrap();
+    assert_eq!(
+        wal.commit_next(1, &committed, &staged).await.unwrap(),
+        NextCommit::Committed(2)
+    );
+    let paused = big(20_000);
+    let paused_staged = wal.stage_unslotted(&paused).await.unwrap();
+    assert!(payload(&committed).exists() && payload(&paused).exists());
+
+    // The sweep reclaims only the paused write's payload...
+    assert_eq!(wal.collect_orphan_payloads(Utc::now()).await.unwrap(), 1);
+    assert!(payload(&committed).exists());
+    assert!(!payload(&paused).exists());
+    assert_eq!(
+        wal.read(2).await.unwrap().unwrap().batches[0].upserts.len(),
+        2_000
+    );
+    // ...and the paused writer, resuming, cannot publish a reference to it.
+    assert_eq!(
+        wal.commit_next(2, &paused, &paused_staged).await.unwrap(),
+        NextCommit::Conflict
+    );
+    assert_eq!(wal.head().await.unwrap(), 2);
+    // A second sweep finds nothing left to do.
+    assert_eq!(wal.collect_orphan_payloads(Utc::now()).await.unwrap(), 0);
+}

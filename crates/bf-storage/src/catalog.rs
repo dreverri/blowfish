@@ -34,6 +34,11 @@ const STORE: &str = "postgres-catalog";
 
 /// The schema. Keys sort bytewise (`COLLATE "C"`), like object-store listings, so the primary
 /// key serves prefix scans and "newest slot" lookups.
+/// Version of `MIGRATION`. Raise it with every change to the SQL below: a catalog at a lower
+/// version is upgraded at startup, and a server older than its catalog refuses to start.
+/// 2: `bf_abandoned` and `bf_abandon` (reclaiming payloads of rebasable writes).
+const SCHEMA_VERSION: i32 = 2;
+
 const MIGRATION: &str = r#"
 CREATE TABLE IF NOT EXISTS bf_objects (
     deployment    text NOT NULL,
@@ -44,6 +49,15 @@ CREATE TABLE IF NOT EXISTS bf_objects (
     wal_fp        bigint,
     wal_tombstone boolean,
     PRIMARY KEY (deployment, key)
+);
+
+-- Write IDs whose rebasable payloads were reclaimed uncommitted: they can never commit.
+CREATE TABLE IF NOT EXISTS bf_abandoned (
+    deployment text NOT NULL,
+    dir        text COLLATE "C" NOT NULL,
+    write_id   uuid NOT NULL,
+    at         timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (deployment, dir, write_id)
 );
 
 -- One lock per namespace WAL: every slot creation takes it, so slot allocation is a queue.
@@ -85,6 +99,10 @@ BEGIN
     SELECT substr(key, length(p_dir) + 1, 20)::bigint INTO seq FROM bf_objects
     WHERE deployment = p_dep AND key > lo AND key < hi AND write_id = p_write_id LIMIT 1;
     IF seq IS NOT NULL THEN outcome := 'already'; RETURN; END IF;
+    IF EXISTS (SELECT 1 FROM bf_abandoned
+               WHERE deployment = p_dep AND dir = p_dir AND write_id = p_write_id) THEN
+        seq := 0; outcome := 'conflict'; RETURN;
+    END IF;
     SELECT key INTO head_key FROM bf_objects
     WHERE deployment = p_dep AND key > p_dir AND key < hi ORDER BY key DESC LIMIT 1;
     head := coalesce(substr(head_key, length(p_dir) + 1, 20)::bigint, 0);
@@ -101,6 +119,21 @@ BEGIN
     INSERT INTO bf_objects (deployment, key, value, write_id, wal_fp, wal_tombstone)
     VALUES (p_dep, p_dir || lpad(seq::text, 20, '0') || '.wal', p_value, p_write_id, p_fp, p_tombstone);
     outcome := 'committed';
+END $$;
+
+-- Before reclaiming a payload staged for no slot: under the WAL lock, either find the entry that
+-- committed it ('committed') or make sure it never will ('abandoned').
+CREATE OR REPLACE FUNCTION bf_abandon(p_dep text, p_dir text, p_write_id uuid) RETURNS text
+LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM bf_wal_lock(p_dep, p_dir);
+    IF EXISTS (SELECT 1 FROM bf_objects WHERE deployment = p_dep AND key > p_dir
+               AND key < p_dir || ':' AND write_id = p_write_id) THEN
+        RETURN 'committed';
+    END IF;
+    INSERT INTO bf_abandoned (deployment, dir, write_id) VALUES (p_dep, p_dir, p_write_id)
+    ON CONFLICT DO NOTHING;
+    RETURN 'abandoned';
 END $$;
 "#;
 
@@ -218,7 +251,35 @@ impl PgCatalog {
         tx.execute("SELECT pg_advisory_xact_lock(7273656473)", &[])
             .await
             .map_err(pg_error)?;
-        tx.batch_execute(MIGRATION).await.map_err(pg_error)?;
+        // The schema is versioned so that an older server, during a rolling upgrade, never
+        // replaces a newer server's functions with its own, and a newer schema it does not know
+        // stops it instead.
+        tx.batch_execute(
+            "CREATE TABLE IF NOT EXISTS bf_schema (one boolean PRIMARY KEY DEFAULT true CHECK (one),
+                                                   version integer NOT NULL)",
+        )
+        .await
+        .map_err(pg_error)?;
+        let installed: i32 = tx
+            .query_opt("SELECT version FROM bf_schema", &[])
+            .await
+            .map_err(pg_error)?
+            .map_or(0, |row| row.get(0));
+        if installed > SCHEMA_VERSION {
+            return Err(Error::Config(
+                "the metadata catalog was upgraded by a newer blowfish; upgrade this server",
+            ));
+        }
+        if installed < SCHEMA_VERSION {
+            tx.batch_execute(MIGRATION).await.map_err(pg_error)?;
+            tx.execute(
+                "INSERT INTO bf_schema (version) VALUES ($1)
+                 ON CONFLICT (one) DO UPDATE SET version = excluded.version",
+                &[&SCHEMA_VERSION],
+            )
+            .await
+            .map_err(pg_error)?;
+        }
         tx.commit().await.map_err(pg_error)?;
         Ok(catalog)
     }
@@ -321,6 +382,20 @@ impl PgCatalog {
             "already" => NextResult::AlreadyCommitted(seq),
             _ => NextResult::Conflict,
         })
+    }
+
+    /// Before reclaiming the payload of rebasable write `write_id`: true once it can never commit
+    /// (it is fenced), false if it already committed under `dir`.
+    pub async fn abandon(&self, dir: &str, write_id: Uuid) -> Result<bool, Error> {
+        let client = self.client().await?;
+        let row = client
+            .query_one(
+                "SELECT bf_abandon($1, $2, $3)",
+                &[&self.deployment, &dir, &write_id],
+            )
+            .await
+            .map_err(pg_error)?;
+        Ok(row.get::<_, &str>(0) == "abandoned")
     }
 
     async fn get(
