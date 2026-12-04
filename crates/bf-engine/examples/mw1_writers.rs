@@ -91,6 +91,13 @@ fn pct(sorted: &[f64], p: f64) -> f64 {
 
 #[tokio::main]
 async fn main() {
+    // `MW1_LOG=object_store=info` shows the object store's retries (status, backoff) on stderr.
+    if let Ok(filter) = std::env::var("MW1_LOG") {
+        tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
+            .with_writer(std::io::stderr)
+            .init();
+    }
     let a: Vec<String> = std::env::args().collect();
     if a.len() < 7 {
         panic!(

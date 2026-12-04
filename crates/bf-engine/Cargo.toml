@@ -48,6 +48,7 @@ imbl = "7.0.2"
 
 [dev-dependencies]
 bf-engine = { path = ".", features = ["test-hooks"] }
+tracing-subscriber = { version = "0.3.22", features = ["env-filter"] }
 numkong = "=7.8.7"
 bf-text = { path = "../bf-text", features = ["legacy-fixtures"] }
 bf-vector = { path = "../bf-vector", features = ["legacy-fixtures"] }
