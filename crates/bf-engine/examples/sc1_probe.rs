@@ -1,6 +1,7 @@
 //! Round SC1: what the strong-consistency WAL probe costs per query on a store with a fixed
 //! request latency. A local-file store is wrapped so every `HEAD` and `GET` waits `SC1_LAT_MS`
-//! (default 8, about in-region S3).
+//! (default 8, about in-region S3). `SC1_META_LAT_MS`, when set, is the latency of metadata keys
+//! instead (`bf_storage::is_metadata_key`: WAL slots, manifests, ...), modelling a metadata database.
 //!
 //! With `SC1_URL` set it runs against a real bucket instead of the injected latency.
 //!
@@ -44,6 +45,7 @@ impl Rng {
 struct Slow {
     inner: LocalFileSystem,
     latency: Duration,
+    meta_latency: Duration,
 }
 impl fmt::Display for Slow {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -68,7 +70,12 @@ impl ObjectStore for Slow {
         self.inner.put_multipart_opts(p, o).await
     }
     async fn get_opts(&self, p: &Path, o: GetOptions) -> object_store::Result<GetResult> {
-        tokio::time::sleep(self.latency).await;
+        let latency = if bf_storage::is_metadata_key(p.as_ref()) {
+            self.meta_latency
+        } else {
+            self.latency
+        };
+        tokio::time::sleep(latency).await;
         self.inner.get_opts(p, o).await
     }
     fn delete_stream(
@@ -90,7 +97,7 @@ impl ObjectStore for Slow {
 
 /// `SC1_URL=s3://bucket/prefix` (and `SC1_REGION`) opens a real bucket instead, with no injected
 /// latency; the directory argument is then ignored.
-async fn open(dir: &str, latency_ms: u64, single: bool) -> Storage {
+async fn open(dir: &str, latency_ms: u64, meta_ms: u64, single: bool) -> Storage {
     if let Ok(url) = std::env::var("SC1_URL") {
         return Storage::open(&bf_storage::StorageConfig {
             url,
@@ -105,6 +112,7 @@ async fn open(dir: &str, latency_ms: u64, single: bool) -> Storage {
     let backend = Arc::new(Slow {
         inner: fs,
         latency: Duration::from_millis(latency_ms),
+        meta_latency: Duration::from_millis(meta_ms),
     });
     Storage::from_backend(backend, Path::from("s"), false, single)
         .await
@@ -119,7 +127,7 @@ async fn main() {
             let rows: u64 = a[3].parse().unwrap();
             let d: usize = a[4].parse().unwrap();
             let engine = Engine::with_config(
-                open(&a[2], 0, false).await,
+                open(&a[2], 0, 0, false).await,
                 EngineConfig {
                     recall_sample_rate: 0.0,
                     ..Default::default()
@@ -163,8 +171,12 @@ async fn main() {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(8);
+            let meta: u64 = std::env::var("SC1_META_LAT_MS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(lat);
             let engine = Engine::with_config(
-                open(&a[2], lat, single).await,
+                open(&a[2], lat, meta, single).await,
                 EngineConfig {
                     indexing: false,
                     recall_sample_rate: 0.0,
