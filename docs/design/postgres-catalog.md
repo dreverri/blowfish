@@ -151,9 +151,9 @@ catalog. A spot check (2026-12-03): two servers on a laptop, a us-central1 bucke
 | bucket only | 9 | 1,242 ms | 4,850 ms |
 | with a catalog (local Postgres) | 236 | 18 ms | 369 ms |
 
-The gap is larger than on S3-like latency (MW1): every lost slot race costs GCS write latency from
-a distant client, and GCS limits each object to about one mutation per second, which the bucket
-layout's `manifest-latest` and slot races run into. Caveats: one run each, a client far from its
+The gap is larger than with MW1's simulated S3 latency. Likely causes, not yet measured: every lost
+slot race costs a GCS write from a distant client, and GCS allows each object about one mutation
+per second, which the bucket layout's overwritten objects may hit. Caveats: one run each, a client far from its
 bucket, and a Postgres on the same machine as the servers. Rerun in-region against Cloud SQL
 before quoting it.
 
